@@ -1,2 +1,4 @@
 *.txt
 *.csv
+*.png
+plot.py
