@@ -9,6 +9,7 @@ def create_crypto_context(batch_size):
     # Ternary key for bootstrapping
     secret_key_dist = openfhe.SecretKeyDist.UNIFORM_TERNARY
     parameters.SetSecretKeyDist(secret_key_dist)
+    # parameters.SetSecurityLevel(openfhe.SecurityLevel.HEStd_128_classic)
     parameters.SetSecurityLevel(openfhe.SecurityLevel.HEStd_NotSet)
     parameters.SetRingDim(1 << 15)
 
@@ -207,7 +208,7 @@ def write_benchmark_report(filename, num_iterations, metrics):
 
 def main():
     BATCH_SIZE = 32
-    NUM_ITERATIONS = 100
+    NUM_ITERATIONS = 1
     OUTPUT_FILE = "benchmark_results.txt"
 
     cc = create_crypto_context(batch_size=BATCH_SIZE)

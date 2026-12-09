@@ -9,6 +9,7 @@ def create_crypto_context(batch_size):
     secret_key_dist = openfhe.SecretKeyDist.UNIFORM_TERNARY
     parameters.SetSecretKeyDist(secret_key_dist)
     parameters.SetSecurityLevel(openfhe.SecurityLevel.HEStd_NotSet)
+    # parameters.SetSecurityLevel(openfhe.SecurityLevel.HEStd_128_classic)
     parameters.SetRingDim(1 << 15)
 
     level_budget = [4, 4]
@@ -199,7 +200,7 @@ def main():
 
     # Bootstrapping
     print(f"Starting Bootstrapping")
-    ctxt_data_l2_refreshed = cc.EvalBootstrap(ctxt_data_l2)
+    ctxt_data_l2= cc.EvalBootstrap(ctxt_data_l2)
     print("Bootstrap finished!\n")
 
     # Layer 2
