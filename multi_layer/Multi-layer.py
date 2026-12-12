@@ -1,9 +1,66 @@
 import argparse
 import csv
 import math
+import os
 import random
+import sys
 import time
-import openfhe
+
+
+def configure_openfhe_path():
+    """Prepend custom OpenFHE build directory to sys.path if provided via CLI or env var."""
+    for idx, arg in enumerate(sys.argv):
+        if arg == "--openfhe-path" and idx + 1 < len(sys.argv):
+            custom_path = os.path.expanduser(sys.argv[idx + 1])
+            if os.path.isdir(custom_path):
+                sys.path.insert(0, custom_path)
+            return
+        if arg.startswith("--openfhe-path="):
+            custom_path = os.path.expanduser(arg.split("=", 1)[1])
+            if os.path.isdir(custom_path):
+                sys.path.insert(0, custom_path)
+            return
+
+    env_path = os.environ.get("OPENFHE_PKG_PATH", "").strip()
+    if env_path:
+        expanded_path = os.path.expanduser(env_path)
+        if os.path.isdir(expanded_path):
+            sys.path.insert(0, expanded_path)
+
+
+configure_openfhe_path()
+import openfhe  # noqa: E402
+
+
+# Unified CSV schema shared between traditional CKKS and Functional Bootstrapping benchmarks
+UNIFIED_CSV_FIELDS = [
+    "method",
+    "layer",
+    "activation",
+    "neurons",
+    "block_size",
+    "batch_size",
+    "ring_dim_exp",
+    "security_level",
+    "relu_degree",
+    "p_bits",
+    "fbt_order",
+    "bound",
+    "level_budget",
+    "scaling_mod_size",
+    "level_before_boot",
+    "level_after_boot",
+    "did_bootstrap",
+    "max_abs_err",
+    "mae",
+    "mse",
+    "setup_time_s",
+    "layer_time_s",
+    "repack_time_s",
+    "boot_time_s",
+    "total_step_time_s",
+    "amortized_step_ms",
+]
 
 
 def get_layer_level_cost(activation, relu_degree):
@@ -24,9 +81,18 @@ def parse_args():
     parser = argparse.ArgumentParser(
         description=(
             "Fictitious MLP inference in CKKS with traditional bootstrapping "
-            "(configurable depth, activation, and level budget)."
+            "(configurable depth, activation, level budget, and unified CSV output)."
         )
     )
+    # Environment / library path configuration
+    parser.add_argument(
+        "--openfhe-path",
+        type=str,
+        default=None,
+        help="Optional path to a custom openfhe-python package directory (or set OPENFHE_PKG_PATH)",
+    )
+
+    # Network architecture arguments
     parser.add_argument(
         "--layers", type=int, default=4, help="Total number of network layers"
     )
@@ -40,8 +106,19 @@ def parse_args():
         "--batch-size",
         type=int,
         default=16,
-        help="SIMD batch size (must equal neurons * block_size)",
+        help="SIMD batch size (power of 2 >= neurons * block_size)",
     )
+    parser.add_argument(
+        "--activation",
+        choices=["sigmoid", "relu"],
+        default="sigmoid",
+        help="Homomorphic activation function",
+    )
+    parser.add_argument(
+        "--seed", type=int, default=42, help="Random seed for network initialization"
+    )
+
+    # Cryptographic and polynomial approximation parameters
     parser.add_argument(
         "--ring-dim-exp",
         type=int,
@@ -67,36 +144,27 @@ def parse_args():
         help="Number of layers supported between consecutive bootstraps",
     )
     parser.add_argument(
-        "--activation",
-        choices=["sigmoid", "relu"],
-        default="sigmoid",
-        help="Homomorphic activation function",
-    )
-    parser.add_argument(
         "--relu-degree",
         type=int,
         default=15,
         help="Chebyshev polynomial degree for ReLU approximation",
     )
     parser.add_argument(
-        "--relu-min",
+        "--bound",
         type=float,
-        default=-2.0,
-        help="Lower domain bound for ReLU Chebyshev approximation",
-    )
-    parser.add_argument(
-        "--relu-max",
-        type=float,
-        default=2.0,
-        help="Upper domain bound for ReLU Chebyshev approximation",
-    )
-    parser.add_argument(
-        "--seed", type=int, default=42, help="Random seed for network initialization"
+        default=4.0,
+        help="Symmetric domain bound [-bound, bound] for Chebyshev polynomial approximation",
     )
     parser.add_argument(
         "--always-bootstrap",
         action="store_true",
         help="Force EvalBootstrap after every intermediate layer regardless of remaining levels",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=str,
+        default=".",
+        help="Directory where the benchmark CSV will be saved",
     )
     return parser.parse_args()
 
@@ -141,13 +209,22 @@ def generate_network(num_layers, num_neurons, block_size, seed, activation):
     return x_input, layers, expected_per_layer
 
 
+def get_bootstrap_depth(level_budget, secret_key_dist):
+    """Return bootstrap multiplicative depth across OpenFHE versions."""
+    for cls_name in ("FHECKKSRNS", "CryptoContext"):
+        cls = getattr(openfhe, cls_name, None)
+        if cls is not None and hasattr(cls, "GetBootstrapDepth"):
+            return cls.GetBootstrapDepth(level_budget, secret_key_dist)
+    raise AttributeError("GetBootstrapDepth not found on FHECKKSRNS or CryptoContext.")
+
+
 def create_crypto_context(args):
     """Initialize the CKKS crypto context and precompute bootstrapping tables."""
     parameters = openfhe.CCParamsCKKSRNS()
     secret_key_dist = openfhe.SecretKeyDist.UNIFORM_TERNARY
     parameters.SetSecretKeyDist(secret_key_dist)
 
-    # Reduced security settings for local prototyping (use HEStd_128_classic for benchmarks)
+    # Reduced security settings for local prototyping (use HEStd_128_classic for secure benchmarks)
     parameters.SetSecurityLevel(openfhe.SecurityLevel.HEStd_NotSet)
     parameters.SetRingDim(1 << args.ring_dim_exp)
 
@@ -156,9 +233,7 @@ def create_crypto_context(args):
     # Include a 3-level safety margin so EvalBootstrap retains sufficient scale headroom
     levels_after_bootstrap = (args.layers_per_boot * layer_cost) + 3
 
-    bootstrap_depth = openfhe.FHECKKSRNS.GetBootstrapDepth(
-        level_budget, secret_key_dist
-    )
+    bootstrap_depth = get_bootstrap_depth(level_budget, secret_key_dist)
     total_depth = levels_after_bootstrap + bootstrap_depth
 
     parameters.SetMultiplicativeDepth(total_depth)
@@ -229,15 +304,15 @@ def eval_layer(cc, ctxt, weights, biases, layer_idx, args):
         bias_vec[n_idx * block_size] = biases[n_idx]
     z_ctxt = cc.EvalAdd(acc, cc.MakeCKKSPackedPlaintext(bias_vec))
 
-    # 4. Apply Chebyshev polynomial activation
+    # 4. Apply Chebyshev polynomial activation over symmetric domain [-bound, bound]
     if args.activation == "sigmoid":
-        return cc.EvalLogistic(z_ctxt, -5.0, 5.0, 3)
+        return cc.EvalLogistic(z_ctxt, -args.bound, args.bound, 3)
 
     return cc.EvalChebyshevFunction(
         lambda x: max(0.0, x),
         z_ctxt,
-        args.relu_min,
-        args.relu_max,
+        -args.bound,
+        args.bound,
         args.relu_degree,
     )
 
@@ -276,9 +351,9 @@ def inspect_layer(cc, keys, ctxt, expected_clear, num_neurons, block_size):
 def main():
     args = parse_args()
 
-    if args.batch_size != args.neurons * args.block_size:
+    if args.batch_size < args.neurons * args.block_size:
         raise ValueError(
-            f"--batch-size ({args.batch_size}) must equal "
+            f"--batch-size ({args.batch_size}) must be at least "
             f"neurons * block_size ({args.neurons * args.block_size})."
         )
     if args.neurons > args.block_size:
@@ -286,15 +361,19 @@ def main():
             f"--neurons ({args.neurons}) cannot exceed --block-size ({args.block_size})."
         )
 
-    out_csv = (
-        f"noise_trad_L{args.layers}_N{args.neurons}_"
-        f"{args.activation}_deg{args.relu_degree}_"
-        f"b{args.level_budget}_s{args.scaling_mod_size}_ring{args.ring_dim_exp}.csv"
+    os.makedirs(args.output_dir, exist_ok=True)
+    deg_tag = args.relu_degree if args.activation == "relu" else 3
+    out_csv = os.path.join(
+        args.output_dir,
+        f"bench_trad_L{args.layers}_N{args.neurons}_"
+        f"{args.activation}_deg{deg_tag}_"
+        f"b{args.level_budget}_s{args.scaling_mod_size}_ring{args.ring_dim_exp}.csv",
     )
 
     print(
-        f"=== Traditional CKKS Benchmark | Layers: {args.layers} | "
-        f"Activation: {args.activation} | Budget: [{args.level_budget},{args.level_budget}] | "
+        f"=== Traditional CKKS Benchmark | Layers: {args.layers} | Neurons: {args.neurons} | "
+        f"Activation: {args.activation} | Bound: [-{args.bound}, {args.bound}] | "
+        f"Budget: [{args.level_budget},{args.level_budget}] | "
         f"Scale: {args.scaling_mod_size} | RingDim: 2^{args.ring_dim_exp} ==="
     )
 
@@ -309,7 +388,14 @@ def main():
     cc.EvalRotateKeyGen(keys.secretKey, rot_indices)
     cc.EvalBootstrapKeyGen(keys.secretKey, args.batch_size)
     setup_time = time.time() - t_setup
-    print(f"Setup + KeyGen completed in {setup_time:.2f}s (Total Depth: {total_depth})\n")
+
+    # Maximum parallel inferences supported per ciphertext batch
+    parallel_inferences = max(1, args.batch_size // (args.neurons * args.block_size))
+
+    print(
+        f"Setup + KeyGen completed in {setup_time:.2f}s | Total Depth: {total_depth} | "
+        f"Parallel Samples: {parallel_inferences}\n"
+    )
 
     # Generate network parameters and encrypt input
     x_input, layers, expected_per_layer = generate_network(
@@ -359,18 +445,31 @@ def main():
 
             level_after_boot = ctxt.GetLevel()
 
+        total_step_time = layer_time + repack_time + boot_time
+        amortized_step_ms = (total_step_time / parallel_inferences) * 1000.0
+
         print(
             f"[Layer {idx:2d}/{args.layers}] "
             f"Level: {level_before_boot:2d} -> {level_after_boot:2d} (boot={str(did_bootstrap):5s}) | "
             f"MaxErr: {max_err:.2e} | MAE: {mae:.2e} | MSE: {mse:.2e} | "
-            f"Layer: {layer_time:.2f}s | Repack: {repack_time:.2f}s | Boot: {boot_time:.2f}s"
+            f"Layer: {layer_time:.2f}s | Repack: {repack_time:.2f}s | Boot: {boot_time:.2f}s | "
+            f"Total: {total_step_time:.2f}s (Amtz: {amortized_step_ms:.2f}ms)"
         )
 
         rows.append(
             {
+                "method": "traditional",
                 "layer": idx,
                 "activation": args.activation,
-                "relu_degree": args.relu_degree if args.activation == "relu" else 3,
+                "neurons": args.neurons,
+                "block_size": args.block_size,
+                "batch_size": args.batch_size,
+                "ring_dim_exp": args.ring_dim_exp,
+                "security_level": "HEStd_NotSet",
+                "relu_degree": deg_tag,
+                "p_bits": "N/A",
+                "fbt_order": "N/A",
+                "bound": args.bound,
                 "level_budget": args.level_budget,
                 "scaling_mod_size": args.scaling_mod_size,
                 "level_before_boot": level_before_boot,
@@ -379,15 +478,18 @@ def main():
                 "max_abs_err": max_err,
                 "mae": mae,
                 "mse": mse,
+                "setup_time_s": round(setup_time, 4),
                 "layer_time_s": round(layer_time, 4),
                 "repack_time_s": round(repack_time, 4),
                 "boot_time_s": round(boot_time, 4),
+                "total_step_time_s": round(total_step_time, 4),
+                "amortized_step_ms": round(amortized_step_ms, 4),
             }
         )
 
-    # Export metrics to CSV
+    # Export metrics using the unified CSV schema
     with open(out_csv, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        writer = csv.DictWriter(f, fieldnames=UNIFIED_CSV_FIELDS)
         writer.writeheader()
         writer.writerows(rows)
 

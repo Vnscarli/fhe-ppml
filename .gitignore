@@ -1,4 +1,20 @@
-*.txt
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Environment & local paths
+.env
+.env.*
+
+# Benchmark raw outputs (optional: remove if you want to version specific CSVs)
 *.csv
 *.png
+*.txt
+
 plot.py
+functional-*.py
