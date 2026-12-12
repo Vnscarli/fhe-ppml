@@ -1,20 +1,28 @@
-# Python artifacts
+# Local benchmark runner, plotting scripts, and outputs
+run_benchmarks.sh
+plot.py
+functional-*.py
+results/
+*.csv
+*.txt
+*.png
+*.log
+
+# Python cache and virtual environments
 __pycache__/
 *.py[cod]
-*.so
-*.egg-info/
+*$py.class
 .venv/
+.venv-plot/
 venv/
 env/
 
-# Environment & local paths
-.env
-.env.*
+# OpenFHE local build artifacts or temporary keys
+*.bin
+*.key
+*.ctxt
 
-# Benchmark raw outputs (optional: remove if you want to version specific CSVs)
-*.csv
-*.png
-*.txt
-
-plot.py
-functional-*.py
+# IDE / OS files
+.vscode/
+.idea/
+.DS_Store

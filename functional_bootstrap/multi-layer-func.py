@@ -68,28 +68,19 @@ def parse_args():
     """Parse command-line arguments for the CKKS Functional Bootstrapping MLP benchmark."""
     parser = argparse.ArgumentParser(
         description=(
-            "Fictitious MLP inference in CKKS with Functional Bootstrapping "
-            "(hybrid RLWE/CKKS + Trigonometric Hermite LUT) with unified CSV output."
+            "End-to-end homomorphic MLP inference in CKKS with Functional Bootstrapping "
+            "(RLWE <-> CKKS + EvalFBTNoDecoding + EvalHomDecoding) and unified CSV output."
         )
     )
-    # Environment / library path configuration
     parser.add_argument(
         "--openfhe-path",
         type=str,
         default=None,
         help="Optional path to a custom openfhe-python package directory (or set OPENFHE_PKG_PATH)",
     )
-
-    # Network architecture arguments
-    parser.add_argument(
-        "--layers", type=int, default=4, help="Total number of network layers"
-    )
-    parser.add_argument(
-        "--neurons", type=int, default=4, help="Number of neurons per layer"
-    )
-    parser.add_argument(
-        "--block-size", type=int, default=4, help="Number of slots allocated per neuron"
-    )
+    parser.add_argument("--layers", type=int, default=4, help="Total number of network layers")
+    parser.add_argument("--neurons", type=int, default=4, help="Number of neurons per layer")
+    parser.add_argument("--block-size", type=int, default=4, help="Number of slots allocated per neuron")
     parser.add_argument(
         "--batch-size",
         type=int,
@@ -102,11 +93,7 @@ def parse_args():
         default="sigmoid",
         help="Activation function for LUT",
     )
-    parser.add_argument(
-        "--seed", type=int, default=42, help="Random seed for network initialization"
-    )
-
-    # Cryptographic and Functional Bootstrapping (FBT) parameters
+    parser.add_argument("--seed", type=int, default=42, help="Random seed for network initialization")
     parser.add_argument(
         "--ring-dim-exp",
         type=int,
@@ -156,7 +143,6 @@ def parse_args():
         default=".",
         help="Directory where the benchmark CSV will be saved",
     )
-
     return parser.parse_args()
 
 
@@ -200,11 +186,7 @@ def generate_network(num_layers, num_neurons, block_size, seed, activation):
 
 
 def build_quantized_lut(activation, p_in, p_out, bound):
-    """Discretize continuous activation [-bound, bound] into an integer LUT Z_p_in -> Z_p_out.
-
-    Outputs are mapped to [0, (p_out // 2) - 1] so non-negative activations remain
-    within the positive half of the signed modular domain.
-    """
+    """Discretize continuous activation [-bound, bound] into an integer LUT Z_p_in -> Z_p_out."""
     max_pos_out = (p_out // 2) - 1
 
     def lut_func(x_int):
@@ -224,11 +206,7 @@ def build_quantized_lut(activation, p_in, p_out, bound):
 
 
 def get_hermite_trig_coefficients(func, p_input, order, scale_thi):
-    """Compute scaled complex trigonometric Hermite interpolation coefficients.
-
-    Implements Corollary 1 (1st order) and Theorem 2 (2nd order) from
-    'General Functional Bootstrapping Using CKKS' (divided by 2 * scale_thi).
-    """
+    """Compute scaled complex trigonometric Hermite interpolation coefficients."""
     if order not in (1, 2):
         raise ValueError("Only Hermite interpolation orders 1 and 2 are supported.")
 
@@ -249,7 +227,6 @@ def get_hermite_trig_coefficients(func, p_input, order, scale_thi):
             coeffs.append(alpha_k / scale_factor)
         return coeffs
 
-    # Order 2 (Theorem 2): polynomial degree is 3 * p // 2
     deg = (3 * p_input) // 2
     coeffs = [0j] * (deg + 1)
 
@@ -321,13 +298,14 @@ def has_native_fbt(cc):
     """Check if the loaded openfhe-python build exposes native EvalFBT bindings."""
     return (
         hasattr(cc, "EvalFBTSetup")
-        and hasattr(cc, "EvalFBT")
+        and hasattr(cc, "EvalFBTNoDecoding")
+        and hasattr(cc, "EvalHomDecoding")
         and hasattr(openfhe, "SchemeletRLWEMP")
     )
 
 
 def create_fbt_crypto_context(args):
-    """Initialize the CKKS crypto context for Functional Bootstrapping."""
+    """Initialize the CKKS crypto context for end-to-end homomorphic Functional Bootstrapping."""
     p_in = 1 << args.p_bits
     p_out = 1 << args.p_bits
     Q = 1 << args.q_bits
@@ -359,12 +337,15 @@ def create_fbt_crypto_context(args):
         num_slots_ckks = args.batch_size if flag_sp else (args.batch_size // 2)
         dcrt_bits = bigq.bit_length() - 1
         secret_key_dist = openfhe.SecretKeyDist.SPARSE_ENCAPSULATED
-        levels_after_fbt = 3
+
+        # Leveled operations executed between EvalFBTNoDecoding and EvalHomDecoding:
+        # 1 (rescale FBT out) + 1 (repack mask) + 1 (linear weights) + 1 (normalize to [-0.5, 0.5]) = 4
+        depth_leveled_comp = 4
 
         fbt_depth = compute_fbt_depth(
             lvlb, coeff, p_in, args.fbt_order, secret_key_dist
         )
-        total_depth = levels_after_fbt + fbt_depth
+        total_depth = depth_leveled_comp + fbt_depth
 
         parameters.SetSecretKeyDist(secret_key_dist)
         parameters.SetScalingModSize(dcrt_bits)
@@ -380,6 +361,7 @@ def create_fbt_crypto_context(args):
         fheckks_cls = getattr(openfhe, "FHECKKSRNS", openfhe.CryptoContext)
         boot_depth = fheckks_cls.GetBootstrapDepth(lvlb, secret_key_dist)
         fbt_depth = boot_depth
+        depth_leveled_comp = 0
         total_depth = levels_after_boot + boot_depth
 
         parameters.SetSecretKeyDist(secret_key_dist)
@@ -397,6 +379,8 @@ def create_fbt_crypto_context(args):
     keys = cc.KeyGen()
 
     if has_native_fbt(cc):
+        # Pass lvlsAfterBoot=0 and depthLeveledComputation=4 so EvalHomDecoding
+        # matrices match the exact RNS tower level after the 4 leveled operations.
         cc.EvalFBTSetup(
             coeff,
             num_slots_ckks,
@@ -406,12 +390,12 @@ def create_fbt_crypto_context(args):
             keys.publicKey,
             [0, 0],
             lvlb,
-            3,
             0,
+            depth_leveled_comp,
             args.fbt_order,
         )
         ep = openfhe.SchemeletRLWEMP.GetElementParams(keys.secretKey, total_depth)
-        mode = "native_fbt"
+        mode = "native_fbt_homomorphic"
     else:
         cc.EvalBootstrapSetup(lvlb, [0, 0], num_slots_ckks)
         ep = None
@@ -436,6 +420,7 @@ def create_fbt_crypto_context(args):
         "num_slots_ckks": num_slots_ckks,
         "total_depth": total_depth,
         "fbt_depth": fbt_depth,
+        "depth_leveled_comp": depth_leveled_comp,
         "lut_func": lut_func,
     }
     return cc, keys, fbt_bundle
@@ -448,9 +433,13 @@ def pack_initial_input(cc, public_key, x_input, num_neurons, block_size, batch_s
         for b_idx in range(block_size):
             packed[n_idx * block_size + b_idx] = x_input[b_idx]
 
-    if fbt_bundle["mode"] == "native_fbt":
+    if fbt_bundle["mode"] == "native_fbt_homomorphic":
+        # EvalFBTNoDecoding outputs at level (fbt_depth - lvlb[1]).
+        # Layer 1 skips post-FBT rescale + repack (2 levels), so start at (fbt_depth - lvlb[1] + 2)
+        # to enter EvalHomDecoding at the exact same tower level as all subsequent layers.
+        init_level = fbt_bundle["fbt_depth"] - fbt_bundle["lvlb"][1] + 2
         ptxt = cc.MakeCKKSPackedPlaintext(
-            packed, 1, 0, None, fbt_bundle["num_slots_ckks"]
+            packed, 1, init_level, None, fbt_bundle["num_slots_ckks"]
         )
     else:
         ptxt = cc.MakeCKKSPackedPlaintext(packed)
@@ -506,77 +495,54 @@ def repack_layer(cc, ctxt, num_neurons, block_size, batch_size, is_fixed_manual)
     return repacked
 
 
-def apply_fbt_activation(cc, keys, ctxt, fbt_bundle, args):
-    """Apply Functional Bootstrapping (LUT activation + ciphertext refresh)."""
+def apply_fbt_activation(cc, public_key, ctxt, fbt_bundle, args):
+    """End-to-end homomorphic Functional Bootstrapping using EvalHomDecoding + EvalFBTNoDecoding."""
     p_in = fbt_bundle["p_in"]
     p_out = fbt_bundle["p_out"]
     max_pos_out = (p_out // 2) - 1
 
-    if fbt_bundle["mode"] == "native_fbt":
+    if fbt_bundle["mode"] == "native_fbt_homomorphic":
         Q = fbt_bundle["Q"]
         bigq = fbt_bundle["bigq"]
         coeff = fbt_bundle["coeff"]
         ep = fbt_bundle["ep"]
         num_slots_ckks = fbt_bundle["num_slots_ckks"]
         total_depth = fbt_bundle["total_depth"]
-        lvlb = fbt_bundle["lvlb"]
-        flag_br = lvlb[0] != 1 or lvlb[1] != 1
 
-        # 1. Scale continuous pre-activation [-bound, bound] to RLWE integer range
+        # 1. Scale continuous pre-activation [-bound, bound] to [-0.5, 0.5] (1 level)
         scale_to_unit = 0.5 / args.bound
         ctxt_norm = cc.EvalMult(ctxt, scale_to_unit)
         cc.ModReduceInPlace(ctxt_norm)
 
-        # 2. Decode CKKS slots to RLWE polynomial coefficients (study bridge)
-        ptxt_bridge = cc.Decrypt(ctxt_norm, keys.secretKey)
-        ptxt_bridge.SetLength(args.batch_size)
-        real_slots = ptxt_bridge.GetRealPackedValue()
+        # 2. Homomorphic Slots-to-Coeffs decoding (postScaling = p_in, levelToReduce = 0)
+        ctxt_coeffs = cc.EvalHomDecoding(ctxt_norm, int(p_in), 0)
 
-        int_coeffs = []
-        for val in real_slots:
-            raw_int = int(round(val * p_in))
-            clamped_int = max(-(p_in // 2), min((p_in // 2) - 1, raw_int))
-            int_coeffs.append(clamped_int % p_in)
-
-        if len(int_coeffs) < args.batch_size:
-            int_coeffs.extend([0] * (args.batch_size - len(int_coeffs)))
-
-        ctxt_rlwe = openfhe.SchemeletRLWEMP.EncryptCoeff(
-            int_coeffs, Q, p_in, keys.secretKey, ep, flag_br
-        )
+        # 3. Switch from CKKS coefficient representation to RLWE and back to FBT-ready CKKS
+        ctxt_rlwe = openfhe.SchemeletRLWEMP.ConvertCKKSToRLWE(ctxt_coeffs, Q)
         ctxt_for_fbt = openfhe.SchemeletRLWEMP.ConvertRLWEToCKKS(
-            cc, ctxt_rlwe, keys.publicKey, bigq, num_slots_ckks, total_depth
+            cc, ctxt_rlwe, public_key, bigq, num_slots_ckks, total_depth
         )
 
-        # 3. Evaluate Trigonometric Hermite LUT + Refresh via EvalFBT
-        ctxt_after_fbt = cc.EvalFBT(
+        # 4. Evaluate Trigonometric Hermite LUT directly into CKKS slots (EvalFBTNoDecoding)
+        ctxt_after_fbt = cc.EvalFBTNoDecoding(
             ctxt_for_fbt,
             coeff,
             p_in.bit_length() - 1,
             ep.GetModulus(),
-            args.scale_thi,
-            0,
             args.fbt_order,
         )
 
-        # 4. Convert RLWE output back to continuous CKKS slots
-        polys = openfhe.SchemeletRLWEMP.ConvertCKKSToRLWE(ctxt_after_fbt, Q)
-        computed_ints = openfhe.SchemeletRLWEMP.DecryptCoeff(
-            polys, Q, p_out, keys.secretKey, ep, num_slots_ckks, args.batch_size, flag_br
-        )
-
-        inv_scale = (
-            (1.0 / max_pos_out)
+        # 5. Rescale quantized FBT slot output back to continuous domain (1 level)
+        out_multiplier = (
+            (float(p_out) * 2.0 * args.scale_thi / max_pos_out)
             if args.activation == "sigmoid"
-            else (args.bound / max_pos_out)
+            else (float(p_out) * 2.0 * args.scale_thi * args.bound / max_pos_out)
         )
-        continuous_vals = [float(v) * inv_scale for v in computed_ints[: args.batch_size]]
-        ptxt_out = cc.MakeCKKSPackedPlaintext(
-            continuous_vals, 1, 0, None, num_slots_ckks
-        )
-        return cc.Encrypt(keys.publicKey, ptxt_out)
+        ctxt_out = cc.EvalMult(ctxt_after_fbt, out_multiplier)
+        cc.ModReduceInPlace(ctxt_out)
+        return ctxt_out
 
-    # Fallback mode
+    # Fallback mode (pure CKKS bootstrapping + Chebyshev evaluation of Hermite LUT)
     ctxt_boot = cc.EvalBootstrap(ctxt)
     coeff = fbt_bundle["coeff"]
     scale_thi = args.scale_thi
@@ -595,7 +561,7 @@ def apply_fbt_activation(cc, keys, ctxt, fbt_bundle, args):
 
 
 def inspect_layer(cc, keys, ctxt, expected_clear, num_neurons, block_size):
-    """Decrypt current ciphertext and compute MaxErr, MAE, and MSE against clear text."""
+    """Decrypt current ciphertext ONLY for benchmark error telemetry against clear text."""
     ptxt = cc.Decrypt(ctxt, keys.secretKey)
     ptxt.SetLength(num_neurons * block_size)
     vals = ptxt.GetRealPackedValue()
@@ -632,18 +598,16 @@ def main():
     )
 
     print(
-        f"=== FBT CKKS Benchmark | Layers: {args.layers} | Neurons: {args.neurons} | "
+        f"=== End-to-End Homomorphic FBT Benchmark | Layers: {args.layers} | Neurons: {args.neurons} | "
         f"Activation: {args.activation} | p_bits: {args.p_bits} | Order: {args.fbt_order} | "
         f"Bound: [-{args.bound}, {args.bound}] | RingDim: 2^{args.ring_dim_exp} ==="
     )
 
-    # Setup CKKS/RLWE context and cryptographic keys
     t_setup = time.time()
     cc, keys, fbt_bundle = create_fbt_crypto_context(args)
     setup_time = time.time() - t_setup
-    is_fixed_manual = fbt_bundle["mode"] == "native_fbt"
+    is_fixed_manual = fbt_bundle["mode"] == "native_fbt_homomorphic"
 
-    # Maximum parallel inferences supported per ciphertext batch
     parallel_inferences = max(1, args.batch_size // (args.neurons * args.block_size))
 
     print(
@@ -651,7 +615,6 @@ def main():
         f"Total Depth: {fbt_bundle['total_depth']} | Parallel Samples: {parallel_inferences}\n"
     )
 
-    # Generate network parameters and encrypt input
     x_input, layers, expected_per_layer = generate_network(
         args.layers, args.neurons, args.block_size, args.seed, args.activation
     )
@@ -669,13 +632,13 @@ def main():
         layer_time = time.time() - t0
         level_before_boot = z_ctxt.GetLevel()
 
-        # 2. Functional Bootstrapping (evaluates activation LUT + refreshes levels)
+        # 2. End-to-End Homomorphic Functional Bootstrapping (uses ONLY keys.publicKey)
         tf0 = time.time()
-        ctxt = apply_fbt_activation(cc, keys, z_ctxt, fbt_bundle, args)
+        ctxt = apply_fbt_activation(cc, keys.publicKey, z_ctxt, fbt_bundle, args)
         fbt_time = time.time() - tf0
         level_after_boot = ctxt.GetLevel()
 
-        # Measure error after activation against clear-text reference
+        # Telemetry inspection only
         max_err, mae, mse = inspect_layer(
             cc, keys, ctxt, expected_per_layer[idx - 1], args.neurons, args.block_size
         )
@@ -727,13 +690,12 @@ def main():
                 "repack_time_s": round(repack_time, 4),
                 "boot_time_s": round(fbt_time, 4),
                 "total_step_time_s": round(total_step_time, 4),
-                "amortized_step_ms": round(amortized_step_ms, 4),
+                "amortized_step_time_ms": round(amortized_step_ms, 4),
             }
         )
 
-    # Export metrics using the unified CSV schema
     with open(out_csv, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=UNIFIED_CSV_FIELDS)
+        writer = csv.DictWriter(f, fieldnames=UNIFIED_CSV_FIELDS, extrasaction="raise")
         writer.writeheader()
         writer.writerows(rows)
 
