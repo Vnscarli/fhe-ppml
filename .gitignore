@@ -1,3 +1,16 @@
+# MNIST / torchvision datasets
+data/
+**/data/
+*.gz
+
+# Trained model weights & exported arrays
+models/
+**/models/
+*.pt
+*.pth
+*.npz
+*.npy
+
 # Local benchmark runner, plotting scripts, and outputs
 run_benchmarks.sh
 plot.py
